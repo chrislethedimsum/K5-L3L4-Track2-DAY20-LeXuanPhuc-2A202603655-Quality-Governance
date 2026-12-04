@@ -1,3 +1,15 @@
+from datetime import datetime
+from fractions import Fraction
+import math
+import statistics
+
+
+def _num(value: object, name: str) -> float | int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} phải là số hữu hạn")
+    return value
+
+
 def volume_check(baseline: int, observed: int, minimum: float = 0.75) -> dict:
     """Nhận số hàng nền, số quan sát cùng cửa sổ và ngưỡng tối thiểu.
     Trả {"volume_ratio": float hoặc None, "action": "WARN" hoặc "PASS"}.
@@ -6,7 +18,15 @@ def volume_check(baseline: int, observed: int, minimum: float = 0.75) -> dict:
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch5 s45–s58.
     """
-    raise NotImplementedError("TODO S6: volume_check")
+    base = _num(baseline, "baseline")
+    obs = _num(observed, "observed")
+    min_ratio = _num(minimum, "minimum")
+    if base < 0 or obs < 0 or not (0 <= min_ratio <= 1):
+        raise ValueError("Tham số volume_check ngoài miền hợp lệ")
+    if base == 0:
+        return {"volume_ratio": None, "action": "WARN"}
+    ratio = obs / base
+    return {"volume_ratio": ratio, "action": "WARN" if ratio < min_ratio else "PASS"}
 
 
 def freshness_check(checked_at: str, latest_published_at: str, max_minutes: float = 15) -> dict:
@@ -18,7 +38,22 @@ def freshness_check(checked_at: str, latest_published_at: str, max_minutes: floa
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch5 s45–s58.
     """
-    raise NotImplementedError("TODO S6: freshness_check")
+    threshold = _num(max_minutes, "max_minutes")
+    if threshold <= 0:
+        raise ValueError("max_minutes phải dương")
+    if not isinstance(checked_at, str) or not isinstance(latest_published_at, str):
+        raise ValueError("Mốc thời gian phải là chuỗi ISO-8601")
+    checked = datetime.fromisoformat(checked_at)
+    latest = datetime.fromisoformat(latest_published_at)
+    if checked.tzinfo is None or latest.tzinfo is None:
+        raise ValueError("Mốc thời gian phải có múi giờ")
+    delta_seconds = (checked - latest).total_seconds()
+    if delta_seconds < 0:
+        raise ValueError("latest_published_at không được sau checked_at")
+    return {
+        "age_minutes": round(delta_seconds / 60, 2),
+        "action": "WARN" if delta_seconds > threshold * 60 else "PASS",
+    }
 
 
 def baseline_band(history: list, observed, sensitivity: float = 3, direction: str = "drop") -> dict:
@@ -33,7 +68,40 @@ def baseline_band(history: list, observed, sensitivity: float = 3, direction: st
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch5 s45–s58.
     """
-    raise NotImplementedError("TODO S6: baseline_band")
+    if direction not in {"drop", "spike", "both"}:
+        raise ValueError("direction phải là drop, spike hoặc both")
+    sens = _num(sensitivity, "sensitivity")
+    if sens <= 0:
+        raise ValueError("sensitivity phải dương")
+    obs = _num(observed, "observed")
+    if obs < 0:
+        raise ValueError("observed không được âm")
+    if not isinstance(history, list) or len(history) < 2:
+        raise ValueError("history cần ít nhất 2 điểm")
+    clean_history = [_num(item, "history") for item in history]
+    if any(item < 0 for item in clean_history):
+        raise ValueError("history không được chứa giá trị âm")
+
+    expected = statistics.mean(clean_history)
+    std = statistics.stdev(clean_history)
+    lower = expected - sens * std
+    upper = expected + sens * std
+    z_score = None if std == 0 else round((obs - expected) / std, 2)
+
+    if direction == "drop":
+        warn = obs < lower
+    elif direction == "spike":
+        warn = obs > upper
+    else:
+        warn = obs < lower or obs > upper
+
+    return {
+        "expected": round(expected, 2),
+        "lower": round(lower, 2),
+        "upper": round(upper, 2),
+        "z_score": z_score,
+        "action": "WARN" if warn else "PASS",
+    }
 
 
 def distribution_check(history: list, observed: dict, value: str = "paid", sensitivity: float = 3) -> dict:
@@ -45,7 +113,24 @@ def distribution_check(history: list, observed: dict, value: str = "paid", sensi
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch5 s45–s58.
     """
-    raise NotImplementedError("TODO S6: distribution_check")
+    def _share(counts: dict) -> float:
+        if not isinstance(counts, dict) or not counts:
+            raise ValueError("Mỗi lô phải là dict đếm theo trạng thái")
+        total = 0.0
+        for count in counts.values():
+            num = _num(count, "count")
+            if num < 0:
+                raise ValueError("Số hàng không được âm")
+            total += num
+        if total <= 0:
+            raise ValueError("Tổng số hàng của lô phải dương")
+        target = _num(counts.get(value, 0), "target")
+        return target / total
+
+    hist_shares = [_share(batch) for batch in history]
+    obs_share = _share(observed)
+    band = baseline_band(hist_shares, obs_share, sensitivity=sensitivity, direction="both")
+    return {"share": round(obs_share, 4), **band}
 
 
 def slo_check(good: int, total: int, target: float = 0.99) -> dict:
@@ -57,4 +142,19 @@ def slo_check(good: int, total: int, target: float = 0.99) -> dict:
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch5 s45–s58.
     """
-    raise NotImplementedError("TODO S6: slo_check")
+    if isinstance(good, bool) or isinstance(total, bool) or not isinstance(good, int) or not isinstance(total, int):
+        raise ValueError("good và total phải là số nguyên")
+    tgt = _num(target, "target")
+    if good < 0 or total < 0 or good > total or not (0 < tgt < 1):
+        raise ValueError("Tham số slo_check ngoài miền hợp lệ")
+    if total == 0:
+        return {"sli": None, "budget_remaining": None, "action": "PASS"}
+
+    sli_frac = Fraction(good, total)
+    target_frac = Fraction(str(tgt))
+    budget_frac = Fraction(1) - Fraction(total - good, total) / (Fraction(1) - target_frac)
+    return {
+        "sli": round(float(sli_frac), 6),
+        "budget_remaining": round(float(budget_frac), 6),
+        "action": "PASS" if sli_frac >= target_frac else "WARN",
+    }
